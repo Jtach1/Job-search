@@ -10,6 +10,7 @@ the program doesn't care which board a job came from.
 """
 
 import html
+import os
 import re
 
 import requests
@@ -70,6 +71,74 @@ def fetch_lever(slug: str) -> list[dict]:
     return jobs
 
 
+def _as_text(value) -> str:
+    """USAJOBS returns some fields as a string and others as a list of strings."""
+    if isinstance(value, list):
+        value = " ".join(str(v) for v in value)
+    return strip_html(str(value or ""))
+
+
+def fetch_usajobs() -> list[dict]:
+    """
+    USAJOBS has an official API (free key from developer.usajobs.gov).
+    The key and your email are read from environment variables so they
+    never end up in the repo.
+    """
+    key = os.getenv("USAJOBS_API_KEY")
+    email = os.getenv("USAJOBS_EMAIL")
+    if not key or not email:
+        print("  skipped usajobs: set USAJOBS_API_KEY and USAJOBS_EMAIL")
+        return []
+
+    # USAJOBS wants your email as the User-Agent so they can contact you if needed
+    headers = {"User-Agent": email, "Authorization-Key": key}
+    found = {}  # keyed by id so a job matching two keywords is only kept once
+
+    for keyword in config.USAJOBS_KEYWORDS:
+        params = {
+            "Keyword": keyword,
+            "DatePosted": config.USAJOBS_DAYS_POSTED,
+            "ResultsPerPage": 100,
+            "Fields": "Full",  # "Full" includes duties and qualifications
+        }
+        r = requests.get("https://data.usajobs.gov/api/search",
+                         headers=headers, params=params, timeout=30)
+        r.raise_for_status()
+
+        items = r.json().get("SearchResult", {}).get("SearchResultItems", [])
+        for item in items:
+            d = item.get("MatchedObjectDescriptor", {})
+            details = (d.get("UserArea") or {}).get("Details") or {}
+
+            # Pay grade and salary help the scorer judge whether a job is entry level
+            grade = ""
+            if d.get("JobGrade"):
+                grade = d["JobGrade"][0].get("Code", "")
+            pay = ""
+            if d.get("PositionRemuneration"):
+                p = d["PositionRemuneration"][0]
+                pay = f"{p.get('MinimumRange', '')} to {p.get('MaximumRange', '')}"
+
+            description = " ".join([
+                f"Agency: {d.get('OrganizationName', '')}.",
+                f"Pay grade: {grade}. Pay: {pay}.",
+                _as_text(details.get("JobSummary")),
+                _as_text(details.get("MajorDuties")),
+                _as_text(d.get("QualificationSummary")),
+            ])
+
+            job_id = f"usa:{item.get('MatchedObjectId')}"
+            found[job_id] = {
+                "id": job_id,
+                "company": d.get("OrganizationName", "USAJOBS"),
+                "title": d.get("PositionTitle", ""),
+                "location": d.get("PositionLocationDisplay", ""),
+                "url": d.get("PositionURI", ""),
+                "description": description,
+            }
+    return list(found.values())
+
+
 def fetch_all() -> list[dict]:
     """Fetch every configured board. One broken board shouldn't stop the rest."""
     jobs = []
@@ -83,4 +152,8 @@ def fetch_all() -> list[dict]:
             jobs += fetch_lever(slug)
         except Exception as e:
             print(f"  skipped lever/{slug}: {e}")
+    try:
+        jobs += fetch_usajobs()
+    except Exception as e:
+        print(f"  skipped usajobs: {e}")
     return jobs
