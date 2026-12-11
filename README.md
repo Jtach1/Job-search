@@ -6,7 +6,8 @@ Python tool that scans company job boards and uses AI to score each posting agai
 1. `fetchers.py` pulls postings from Greenhouse and Lever public job-board APIs and from the official USAJOBS API.
 2. `job_scanner.py` filters by title and location so only relevant roles get scored.
 3. Each new posting gets a 0-100 fit score. `scorer.py` asks Claude (needs an API key); `keyword_scorer.py` is a free rule-based alternative that checks certs, entry-level wording, required years, and clearance. `SCORER_MODE` in `config.py` picks which.
-4. `storage.py` saves results to a local SQLite database so a posting is never scored twice.
+4. `storage.py` saves results to a local SQLite database so a posting is never scored twice, and tracks what you've done with each job.
+5. `dashboard.py` is a local Flask web dashboard for scanning and browsing the results.
 
 ## Setup
 ```
@@ -17,6 +18,13 @@ pip install -r requirements.txt
 3. Edit `config.py` with the company boards and title keywords you want.
 
 ## Usage
+Dashboard (recommended): double-click `start.bat`, or run
+```
+python dashboard.py
+```
+It opens in your browser at http://127.0.0.1:5000. Click **Scan now**, sort through matches, and mark jobs Saved, Applied, or Hidden. While it's open it re-scans every few hours (`AUTO_SCAN_HOURS` in `config.py`).
+
+Command line:
 ```
 python job_scanner.py            # scan, score new postings, print best matches
 python job_scanner.py --top 20   # show the 20 best stored jobs
@@ -25,4 +33,3 @@ python job_scanner.py --top 20   # show the 20 best stored jobs
 ## Roadmap
 - Resume tailoring per posting
 - Scheduled background runs
-- Dashboard view
