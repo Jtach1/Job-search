@@ -12,11 +12,10 @@ import os
 import re
 import time
 
-import anthropic
-
 import config
 import storage
 from fetchers import fetch_all
+from keyword_scorer import score_job_keywords
 from scorer import score_job
 
 
@@ -60,11 +59,20 @@ def main() -> None:
         print_rows(storage.top_jobs(conn, args.top))
         return
 
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        raise SystemExit("Set ANTHROPIC_API_KEY first.")
-    with open(config.PROFILE_PATH, encoding="utf-8") as f:
-        profile = f.read()
-    client = anthropic.Anthropic()
+    # Pick the scorer. Claude is more accurate, keywords are free.
+    has_key = bool(os.getenv("ANTHROPIC_API_KEY"))
+    mode = config.SCORER_MODE
+    use_claude = mode == "claude" or (mode == "auto" and has_key)
+    if mode == "claude" and not has_key:
+        raise SystemExit("SCORER_MODE is 'claude' but ANTHROPIC_API_KEY isn't set.")
+
+    client, profile = None, ""
+    if use_claude:
+        import anthropic  # only needed (and only imported) in Claude mode
+        with open(config.PROFILE_PATH, encoding="utf-8") as f:
+            profile = f.read()
+        client = anthropic.Anthropic()
+    print(f"Scorer: {'Claude' if use_claude else 'free keyword scorer'}")
 
     print("Fetching postings...")
     all_jobs = fetch_all()
@@ -76,14 +84,16 @@ def main() -> None:
     for i, job in enumerate(new, 1):
         print(f"  scoring {i}/{len(new)}: {job['title']} @ {job['company']}")
         try:
-            result = score_job(client, profile, job)
+            result = (score_job(client, profile, job) if use_claude
+                      else score_job_keywords(job))
         except Exception as e:
             # Not saving it means it gets retried on the next run
             print(f"    scoring failed, will retry next run: {e}")
             continue
         storage.save(conn, job, result)
         scored_ids.append(job["id"])
-        time.sleep(0.5)  # small pause to stay well under rate limits
+        if use_claude:
+            time.sleep(0.5)  # small pause to stay well under rate limits
 
     print(f"\nNew matches scoring {config.MIN_SCORE_TO_SHOW}+:")
     if scored_ids:

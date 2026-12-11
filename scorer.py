@@ -9,8 +9,6 @@ defensive: a bad response becomes a score of 0 instead of a crash.
 import json
 import re
 
-import anthropic
-
 import config
 
 # The "be strict" and "only credit what's in the profile" lines matter.
@@ -25,7 +23,7 @@ Return ONLY a JSON object, no other text:
  "red_flags": ["<hard requirements the candidate lacks, e.g. clearance, years of SOC experience, specific tools>"]}"""
 
 
-def score_job(client: anthropic.Anthropic, profile: str, job: dict) -> dict:
+def score_job(client, profile: str, job: dict) -> dict:
     user_msg = (
         f"CANDIDATE PROFILE:\n{profile}\n\n"
         f"JOB POSTING:\nCompany: {job['company']}\nTitle: {job['title']}\n"

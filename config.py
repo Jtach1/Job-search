@@ -47,6 +47,29 @@ USAJOBS_KEYWORDS = ["SOC analyst", "cybersecurity analyst", "information securit
 USAJOBS_DAYS_POSTED = 30  # only look at postings from the last N days (max 60)
 
 # --- Scoring -----------------------------------------------------------------
+# "auto"     = use Claude if ANTHROPIC_API_KEY is set, otherwise the free keyword scorer
+# "keywords" = always use the free keyword scorer (no API key, no cost)
+# "claude"   = always use Claude (needs an API key and a few dollars of credit)
+SCORER_MODE = "auto"
+
+# --- Free keyword scorer settings ---------------------------------------------
+# Certs you hold. Each key is a label, each value is a regex for how postings write it.
+MY_CERTS = {
+    "Security+": r"security\s?\+|sec\s?\+|comptia security",
+    "CySA+": r"cysa\s?\+|cybersecurity analyst\s?\+",
+    "Network+": r"network\s?\+|net\s?\+",
+    "A+": r"(?<![\w])a\+",
+    "Project+": r"project\s?\+",
+    "Data+": r"data\s?\+",
+}
+# Other skills or tools you can honestly claim. Add your real ones (splunk, python, ...).
+MY_SKILLS = ["siem", "incident response", "triage", "python", "networking", "active directory"]
+# Clearance levels you hold, lowercase. Valid values: "secret", "top secret".
+# Leave empty if you have none or it has lapsed.
+CLEARANCE_HELD = []
+# Certs you do NOT have. If a posting mentions one, it gets flagged and docked a little.
+CERTS_I_LACK = ["cissp", "cism", "ceh", "gcih", "gcia", "gsec", "oscp", "casp"]
+
 MIN_SCORE_TO_SHOW = 60  # only print new jobs at or above this score
 MODEL = os.getenv("SCORER_MODEL", "claude-sonnet-5-5")  # override with an env var if needed
 

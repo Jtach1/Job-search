@@ -5,7 +5,7 @@ Python tool that scans company job boards and uses AI to score each posting agai
 ## How it works
 1. `fetchers.py` pulls postings from Greenhouse and Lever public job-board APIs and from the official USAJOBS API.
 2. `job_scanner.py` filters by title and location so only relevant roles get scored.
-3. `scorer.py` asks Claude to rate each new posting 0-100 against your profile, with a one-line reason and any red flags.
+3. Each new posting gets a 0-100 fit score. `scorer.py` asks Claude (needs an API key); `keyword_scorer.py` is a free rule-based alternative that checks certs, entry-level wording, required years, and clearance. `SCORER_MODE` in `config.py` picks which.
 4. `storage.py` saves results to a local SQLite database so a posting is never scored twice.
 
 ## Setup
