@@ -1,0 +1,5 @@
+# personal data, keep out of the public repo
+profile.txt
+jobs.db
+__pycache__/
+*.pyc

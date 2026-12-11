@@ -1,0 +1,11 @@
+Target roles: junior SOC analyst, entry-level security analyst
+Location: <your area> (open to remote)
+
+Military/work experience:
+- <role, years, what you actually did>
+
+Education: <degree, in progress or complete>
+Certifications: <list>
+Clearance: <type and status, or none>
+Tools used: <SIEM, EDR, ticketing, scripting languages>
+Projects / home lab: <what you built or practiced>
