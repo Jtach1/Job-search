@@ -74,5 +74,9 @@ MIN_SCORE_TO_SHOW = 60  # only print new jobs at or above this score
 MODEL = os.getenv("SCORER_MODEL", "claude-sonnet-5-5")  # override with an env var if needed
 
 # --- Files -------------------------------------------------------------------
+# --- Dashboard -----------------------------------------------------------------
+DASHBOARD_PORT = 5000
+AUTO_SCAN_HOURS = 4  # re-scan this often while the dashboard is open. 0 turns it off.
+
 DB_PATH = "jobs.db"
 PROFILE_PATH = "profile.txt"
