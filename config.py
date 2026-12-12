@@ -34,10 +34,20 @@ TITLE_EXCLUDE = [
 ]
 
 # If this list is empty, every location is kept. Otherwise the posting's
-# location must contain at least one of these (lowercase).
-LOCATION_KEYWORDS = [
-    "remote", "massachusetts", ", ma", "boston", "united states",
-    "multiple locations", "anywhere in the u",  # how USAJOBS labels nationwide/remote jobs
+# location must contain at least one of these (lowercase). Empty = willing to
+# relocate anywhere, plus remote and hybrid.
+LOCATION_KEYWORDS = []
+
+# Locations to skip even when the list above is empty: anything outside the US.
+# Matched as whole words in the lowercase location text. Add more as you see them.
+LOCATION_EXCLUDE = [
+    "emea", "apac", "latam", "uk", "united kingdom", "london", "ireland", "dublin",
+    "germany", "berlin", "munich", "france", "paris", "spain", "madrid", "italy",
+    "netherlands", "amsterdam", "poland", "warsaw", "israel", "tel aviv", "india",
+    "bangalore", "bengaluru", "pune", "hyderabad", "singapore", "japan", "tokyo",
+    "australia", "sydney", "canada", "toronto", "vancouver", "montreal", "brazil",
+    "mexico", "philippines", "ukraine", "romania", "portugal", "lisbon", "sweden",
+    "denmark", "norway", "finland", "switzerland", "zurich", "dubai", "uae",
 ]
 
 # --- USAJOBS -----------------------------------------------------------------
