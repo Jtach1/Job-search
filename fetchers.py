@@ -84,6 +84,32 @@ def fetch_lever(slug: str) -> list[dict]:
     return jobs
 
 
+def fetch_ashby(name: str) -> list[dict]:
+    """Ashby's public job-board API. Same idea as Greenhouse and Lever."""
+    url = f"https://api.ashbyhq.com/posting-api/job-board/{name}"
+    r = requests.get(url, headers=HEADERS, timeout=30)
+    r.raise_for_status()
+
+    jobs = []
+    for j in r.json().get("jobs", []):
+        if j.get("isListed") is False:
+            continue
+        location = j.get("location") or ""
+        if j.get("isRemote") and "remote" not in location.lower():
+            location = f"{location} (Remote)".strip()
+        link = j.get("jobUrl") or j.get("applyUrl") or ""
+        jobs.append({
+            "id": f"ab:{name}:{j.get('id') or link}",
+            "company": name,
+            "title": j.get("title", ""),
+            "location": location,
+            "url": link,
+            "posted": to_date(j.get("publishedAt")),
+            "description": j.get("descriptionPlain") or strip_html(j.get("descriptionHtml", "")),
+        })
+    return jobs
+
+
 def _as_text(value) -> str:
     """USAJOBS returns some fields as a string and others as a list of strings."""
     if isinstance(value, list):
@@ -153,26 +179,26 @@ def fetch_usajobs() -> list[dict]:
     return list(found.values())
 
 
-def fetch_all() -> list[dict]:
+def fetch_all(log=print) -> list[dict]:
     """Fetch every configured board. One broken board shouldn't stop the rest."""
-    jobs = []
-    for slug in config.GREENHOUSE:
+    jobs, missing = [], []
+    boards = ([("gh", s, fetch_greenhouse) for s in config.GREENHOUSE]
+              + [("lv", s, fetch_lever) for s in config.LEVER]
+              + [("ab", s, fetch_ashby) for s in getattr(config, "ASHBY", [])])
+    for tag, slug, fetch in boards:
         try:
-            jobs += fetch_greenhouse(slug)
-        except Exception as e:
-            print(f"  skipped greenhouse/{slug}: {e}")
-    for slug in config.LEVER:
-        try:
-            jobs += fetch_lever(slug)
-        except Exception as e:
-            print(f"  skipped lever/{slug}: {e}")
+            jobs += fetch(slug)
+        except Exception:
+            missing.append(f"{tag}/{slug}")
+    if missing:
+        log(f"Boards that didn't respond (wrong name, or none): {', '.join(missing)}")
     try:
         jobs += fetch_usajobs()
     except Exception as e:
-        print(f"  skipped usajobs: {e}")
+        log(f"  skipped usajobs: {e}")
     try:
         import email_alerts  # imported here so the rest works without it
         jobs += email_alerts.fetch_email_jobs()
     except Exception as e:
-        print(f"  skipped email alerts: {e}")
+        log(f"  skipped email alerts: {e}")
     return jobs

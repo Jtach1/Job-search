@@ -12,8 +12,19 @@ import os
 #   boards.greenhouse.io/<slug>   or   jobs.lever.co/<slug>
 # These are examples. Swap in the companies you actually care about.
 # A slug that doesn't exist is skipped, so a typo won't crash the run.
-GREENHOUSE = ["cloudflare", "okta"]
+# The extra names below are educated guesses at security-heavy employers. A name that
+# isn't a real board is skipped (the scan log says which), and `python check_boards.py --config`
+# tests every name here and tells you which ones actually exist and have matching jobs.
+GREENHOUSE = [
+    "cloudflare", "okta", "datadog", "sentinelone", "tanium", "zscaler", "wizinc",
+    "huntress", "expel", "arcticwolf", "abnormalsecurity", "redcanary", "axonius",
+    "cybereason", "rubrik", "netskope", "coalfire", "securityscorecard", "dragos",
+    "gitlab", "coinbase", "robinhood", "twilio", "dropbox", "elastic", "pagerduty",
+]
 LEVER = ["palantir"]
+# Ashby is a newer job-board system that many startups use. Same idea: the name comes from
+# jobs.ashbyhq.com/<name>.
+ASHBY = ["snyk", "vanta", "drata", "1password"]
 
 # --- What to keep ------------------------------------------------------------
 # A title has to match at least one INCLUDE pattern and none of the EXCLUDE ones.
@@ -96,10 +107,23 @@ MODEL = os.getenv("SCORER_MODEL", "claude-sonnet-5-5")  # override with an env v
 # --- Files -------------------------------------------------------------------
 # --- Dashboard -----------------------------------------------------------------
 DASHBOARD_PORT = 5000
+SCAN_ON_START = True  # run a scan as soon as the dashboard opens
+AI_SCORES_PER_SCAN = 60  # most jobs Claude scores per scan (caps cost). Extras are scored
+                         # for free by keywords now and get AI-scored on a later scan.
 AUTO_SCAN_HOURS = 4  # re-scan this often while the dashboard is open. 0 turns it off.
+
+# Desktop pop-up (Windows) when a scan finds brand-new jobs scoring at least this much.
+# Only automatic scans notify; when you click Scan now you're already looking at the page.
+NOTIFY = True
+NOTIFY_MIN_SCORE = 80
+
+# --- Application tracker -----------------------------------------------------------
+# When you mark a job Applied, a follow-up reminder is set this many days out.
+FOLLOW_UP_DAYS = 7
 
 # --- Resume tailoring ----------------------------------------------------------
 RESUME_PATH = "master_resume.json"   # your resume, saved once from the dashboard
+RESUME_DOCX = "master_resume.docx"   # a copy of your original Word file, so its layout can be kept
 TAILORED_DIR = "tailored_resumes"    # tailored .docx files are saved here too
 
 DB_PATH = "jobs.db"

@@ -78,7 +78,7 @@ def run_scan(log=print) -> dict:
     log(f"Scorer: {scorer_name}")
 
     log("Fetching postings...")
-    all_jobs = fetch_all()
+    all_jobs = fetch_all(log)
 
     rejected = Counter()
     matched = []
@@ -88,22 +88,52 @@ def run_scan(log=print) -> dict:
             rejected[reason] += 1
         else:
             matched.append(job)
-    new = [j for j in matched if not storage.is_known(conn, j["id"])]
-    log(f"{len(all_jobs)} fetched, {len(matched)} passed filters, {len(new)} new")
+    # Work out what needs scoring: brand-new jobs, plus older jobs that only got the free
+    # keyword score (so they can pick up an AI summary now that Claude is available).
+    to_score = []  # (job, is_new)
+    for job in matched:
+        state = storage.known_state(conn, job["id"])
+        if state is None:
+            to_score.append((job, True))
+            continue
+        storage.fill_posted(conn, job["id"], job.get("posted", ""))
+        scored_by, has_breakdown = state
+        if use_claude and (scored_by != "claude" or not has_breakdown):
+            to_score.append((job, False))  # upgrade to an AI score and summary
+        elif not use_claude and not has_breakdown and scored_by != "claude":
+            to_score.append((job, False))  # free re-score so it gets a breakdown
+    new_count = sum(1 for _, is_new in to_score if is_new)
+    log(f"{len(all_jobs)} fetched, {len(matched)} passed filters, {new_count} new")
 
-    scored_ids = []
-    for i, job in enumerate(new, 1):
-        log(f"Scoring {i}/{len(new)}: {job['title']} @ {job['company']}")
+    ai_left = config.AI_SCORES_PER_SCAN if use_claude else 0
+    scored_ids, ai_count, new_hits = [], 0, []
+    for i, (job, is_new) in enumerate(to_score, 1):
+        with_ai = use_claude and ai_left > 0
+        if use_claude and not with_ai and not is_new:
+            continue  # out of AI budget: leave older jobs for the next scan
+        if not is_new:
+            # Keep any full posting text you pasted in, instead of the thinner copy from this fetch
+            stored = storage.get_job(conn, job["id"])
+            if stored and len(stored["description"]) > len(job.get("description", "")):
+                job = {**job, "description": stored["description"]}
+        log(f"Scoring {i}/{len(to_score)}: {job['title']} @ {job['company']}")
         try:
-            result = (score_job(client, profile, job) if use_claude
-                      else score_job_keywords(job))
+            result = score_job(client, profile, job) if with_ai else score_job_keywords(job)
         except Exception as e:
             # Not saving it means it gets retried on the next run
             log(f"  scoring failed, will retry next run: {e}")
             continue
-        storage.save(conn, job, result)
+        result["scored_by"] = "claude" if with_ai else "keywords"
+        if is_new:
+            storage.save(conn, job, result)
+        else:
+            storage.update_scores(conn, job["id"], result)
         scored_ids.append(job["id"])
-        if use_claude:
+        if is_new and result["score"] >= config.NOTIFY_MIN_SCORE:
+            new_hits.append({"title": job["title"], "company": job["company"], "score": result["score"]})
+        if with_ai:
+            ai_left -= 1
+            ai_count += 1
             time.sleep(0.5)  # small pause to stay well under rate limits
 
     conn.close()
@@ -111,10 +141,13 @@ def run_scan(log=print) -> dict:
         "scorer": scorer_name,
         "fetched": len(all_jobs),
         "passed": len(matched),
-        "new": len(new),
+        "new": new_count,
         "scored": len(scored_ids),
+        "ai_scored": ai_count,
+        "waiting_for_ai": max(0, sum(1 for _ in to_score) - len(scored_ids)) if use_claude else 0,
         "rejected": dict(rejected),
         "scored_ids": scored_ids,
+        "new_hits": sorted(new_hits, key=lambda h: -h["score"]),
     }
 
 
