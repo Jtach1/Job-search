@@ -2,6 +2,11 @@
 profile.txt
 jobs.db
 master_resume.json
+master_resume.docx
 tailored_resumes/
 __pycache__/
 *.pyc
+dist/
+build/
+*.spec
+dashboard.log
