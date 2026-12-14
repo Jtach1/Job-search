@@ -15,7 +15,9 @@ import re
 import time
 from collections import Counter
 
+import ai
 import config
+import resume
 import storage
 from fetchers import fetch_all
 from keyword_scorer import score_job_keywords
@@ -30,11 +32,13 @@ def filter_reason(job: dict) -> str | None:
         return "title doesn't match"
     if any(re.search(p, title) for p in config.TITLE_EXCLUDE):
         return "senior or management title"
-    if config.LOCATION_KEYWORDS:
-        loc = job["location"].lower()
-        # A posting with no location listed is kept rather than guessed at
-        if loc and not any(k in loc for k in config.LOCATION_KEYWORDS):
+    loc = job["location"].lower()
+    # A posting with no location listed is kept rather than guessed at
+    if loc:
+        if config.LOCATION_KEYWORDS and not any(k in loc for k in config.LOCATION_KEYWORDS):
             return "location"
+        if any(re.search(rf"\b{re.escape(k)}\b", loc) for k in config.LOCATION_EXCLUDE):
+            return "outside the US"
     return None
 
 
@@ -52,10 +56,17 @@ def pick_scorer():
     if not use_claude:
         return False, None, ""
 
-    import anthropic  # only needed (and only imported) in Claude mode
-    with open(config.PROFILE_PATH, encoding="utf-8") as f:
-        profile = f.read()
-    return True, anthropic.Anthropic(), profile
+    # What the scorer knows about you: profile.txt (if you made one) plus your saved resume
+    profile = ""
+    if os.path.exists(config.PROFILE_PATH):
+        with open(config.PROFILE_PATH, encoding="utf-8") as f:
+            profile = f.read()
+    resume_text = resume.master_text()
+    if resume_text:
+        profile += "\n\nRESUME:\n" + resume_text
+    if not profile.strip():
+        raise RuntimeError("Add your resume in the dashboard (Resume button) or create profile.txt first.")
+    return True, ai.get_client(), profile
 
 
 def run_scan(log=print) -> dict:

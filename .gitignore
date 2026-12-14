@@ -1,5 +1,7 @@
 # personal data, keep out of the public repo
 profile.txt
 jobs.db
+master_resume.json
+tailored_resumes/
 __pycache__/
 *.pyc

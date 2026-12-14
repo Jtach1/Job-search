@@ -20,6 +20,7 @@ Only credit experience that appears in the candidate profile. Never assume extra
 Return ONLY a JSON object, no other text:
 {"score": <0-100 integer>,
  "summary": "<one sentence: why this score>",
+ "job_summary": "<2-3 plain sentences on what the job actually involves: main duties, tools, level>",
  "red_flags": ["<hard requirements the candidate lacks, e.g. clearance, years of SOC experience, specific tools>"]}"""
 
 
@@ -33,7 +34,7 @@ def score_job(client, profile: str, job: dict) -> dict:
 
     resp = client.messages.create(
         model=config.MODEL,
-        max_tokens=500,
+        max_tokens=700,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": user_msg}],
     )
@@ -46,7 +47,8 @@ def score_job(client, profile: str, job: dict) -> dict:
         return {
             "score": int(data.get("score", 0)),
             "summary": str(data.get("summary", "")),
+            "job_summary": str(data.get("job_summary", "")),
             "red_flags": list(data.get("red_flags", [])),
         }
     except (json.JSONDecodeError, ValueError, TypeError):
-        return {"score": 0, "summary": "Could not parse model output.", "red_flags": []}
+        return {"score": 0, "summary": "Could not parse model output.", "job_summary": "", "red_flags": []}

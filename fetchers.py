@@ -12,6 +12,7 @@ the program doesn't care which board a job came from.
 import html
 import os
 import re
+from datetime import datetime, timezone
 
 import requests
 
@@ -25,6 +26,16 @@ def strip_html(text: str) -> str:
     text = html.unescape(text or "")
     text = re.sub(r"<[^>]+>", " ", text)       # drop tags
     return re.sub(r"\s+", " ", text).strip()   # collapse whitespace
+
+
+def to_date(value) -> str:
+    """Turn an ISO timestamp or epoch-milliseconds into 'YYYY-MM-DD' (or '' if unknown)."""
+    if not value:
+        return ""
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, timezone.utc).strftime("%Y-%m-%d")
+    m = re.match(r"(\d{4}-\d{2}-\d{2})", str(value))
+    return m.group(1) if m else ""
 
 
 def fetch_greenhouse(slug: str) -> list[dict]:
@@ -42,6 +53,7 @@ def fetch_greenhouse(slug: str) -> list[dict]:
             "title": j.get("title", ""),
             "location": (j.get("location") or {}).get("name", ""),
             "url": j.get("absolute_url", ""),
+            "posted": to_date(j.get("first_published") or j.get("updated_at")),
             "description": strip_html(j.get("content", "")),
         })
     return jobs
@@ -66,6 +78,7 @@ def fetch_lever(slug: str) -> list[dict]:
             "title": j.get("text", ""),
             "location": (j.get("categories") or {}).get("location", "") or "",
             "url": j.get("hostedUrl", ""),
+            "posted": to_date(j.get("createdAt")),
             "description": f"{j.get('descriptionPlain', '')} {extra}".strip(),
         })
     return jobs
@@ -134,6 +147,7 @@ def fetch_usajobs() -> list[dict]:
                 "title": d.get("PositionTitle", ""),
                 "location": d.get("PositionLocationDisplay", ""),
                 "url": d.get("PositionURI", ""),
+                "posted": to_date(d.get("PublicationStartDate")),
                 "description": description,
             }
     return list(found.values())
@@ -156,4 +170,9 @@ def fetch_all() -> list[dict]:
         jobs += fetch_usajobs()
     except Exception as e:
         print(f"  skipped usajobs: {e}")
+    try:
+        import email_alerts  # imported here so the rest works without it
+        jobs += email_alerts.fetch_email_jobs()
+    except Exception as e:
+        print(f"  skipped email alerts: {e}")
     return jobs

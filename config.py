@@ -56,6 +56,16 @@ LOCATION_EXCLUDE = [
 USAJOBS_KEYWORDS = ["SOC analyst", "cybersecurity analyst", "information security analyst"]
 USAJOBS_DAYS_POSTED = 30  # only look at postings from the last N days (max 60)
 
+# --- Email alerts ----------------------------------------------------------------
+# Reads the dedicated inbox that receives your Indeed and LinkedIn job alerts.
+# Needs EMAIL_ADDRESS and EMAIL_APP_PASSWORD set as environment variables.
+# Without them the email step is skipped and everything else still runs.
+# Mail server for your provider:
+#   Gmail: imap.gmail.com   Yahoo: imap.mail.yahoo.com   iCloud: imap.mail.me.com
+EMAIL_IMAP_HOST = "imap.gmail.com"
+EMAIL_DAYS_BACK = 7                                  # how far back to read
+EMAIL_SENDER_DOMAINS = ["indeed.com", "linkedin.com"]  # only emails from these are read
+
 # --- Scoring -----------------------------------------------------------------
 # "auto"     = use Claude if ANTHROPIC_API_KEY is set, otherwise the free keyword scorer
 # "keywords" = always use the free keyword scorer (no API key, no cost)
@@ -87,6 +97,10 @@ MODEL = os.getenv("SCORER_MODEL", "claude-sonnet-5-5")  # override with an env v
 # --- Dashboard -----------------------------------------------------------------
 DASHBOARD_PORT = 5000
 AUTO_SCAN_HOURS = 4  # re-scan this often while the dashboard is open. 0 turns it off.
+
+# --- Resume tailoring ----------------------------------------------------------
+RESUME_PATH = "master_resume.json"   # your resume, saved once from the dashboard
+TAILORED_DIR = "tailored_resumes"    # tailored .docx files are saved here too
 
 DB_PATH = "jobs.db"
 PROFILE_PATH = "profile.txt"

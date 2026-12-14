@@ -82,4 +82,17 @@ def score_job_keywords(job: dict) -> dict:
 
     score = max(0, min(100, score))
     summary = ("Keyword match: " + "; ".join(reasons)) if reasons else "Keyword match: no strong signals"
-    return {"score": score, "summary": summary, "red_flags": flags}
+    return {"score": score, "summary": summary, "red_flags": flags,
+            "job_summary": quick_summary(job)}
+
+
+def quick_summary(job: dict) -> str:
+    """Free stand-in for the AI summary: the first couple of real sentences of the
+    posting. Returns '' when the posting text is too thin (like email alerts)."""
+    text = job.get("description", "") or ""
+    # USAJOBS descriptions start with "Agency: X. Pay grade: GS. Pay: A to B." metadata
+    text = re.sub(r"^Agency: .*?\. Pay grade: .*?\. Pay: .*?\.\s*", "", text)
+    if len(text) < 150:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if 40 <= len(s.strip()) <= 260]
+    return " ".join(sentences[:2])
