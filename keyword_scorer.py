@@ -9,6 +9,7 @@ All the numbers below are easy to tweak.
 
 import re
 
+import clearance
 import config
 
 # Spelled-out numbers show up a lot in federal postings ("one year of experience")
@@ -33,57 +34,69 @@ def _required_years(text: str) -> int | None:
 
 def score_job_keywords(job: dict) -> dict:
     text = f"{job['title']} {job['description']}".lower()
-    score = 40  # baseline: the title already passed the filters
+    # Each part is one line of the breakdown shown in the dashboard. The score is their sum.
+    parts = [{"label": "Title matches your target roles", "points": 40,
+              "note": "Starting score for passing the title filter"}]
     reasons, flags = [], []
 
     # Certs I hold, +8 each (max 24)
     hits = [name for name, rx in config.MY_CERTS.items() if re.search(rx, text)]
     if hits:
-        score += min(8 * len(hits), 24)
+        parts.append({"label": "Certs you hold", "points": min(8 * len(hits), 24),
+                      "note": ", ".join(hits) + " (+8 each, max +24)"})
         reasons.append("mentions your certs: " + ", ".join(hits))
 
     # Other skills, +3 each (max 12)
     skills = [s for s in config.MY_SKILLS if s.lower() in text]
     if skills:
-        score += min(3 * len(skills), 12)
+        parts.append({"label": "Skill matches", "points": min(3 * len(skills), 12),
+                      "note": ", ".join(skills[:5]) + " (+3 each, max +12)"})
         reasons.append("skill matches: " + ", ".join(skills[:4]))
 
     # Entry-level wording
     if any(re.search(p, text) for p in ENTRY_SIGNALS):
-        score += 10
+        parts.append({"label": "Entry-level wording", "points": 10,
+                      "note": "Mentions junior, entry level, tier 1, or a low federal grade"})
         reasons.append("entry-level wording")
 
     # Veteran-friendly wording or DoD cert baselines (Sec+ satisfies 8570)
     if any(re.search(p, text) for p in VETERAN_SIGNALS):
-        score += 6
+        parts.append({"label": "Veteran / DoD wording", "points": 6,
+                      "note": "Mentions veterans, military, or DoD 8570/8140"})
         reasons.append("veteran/DoD wording")
 
     # Required experience
     years = _required_years(text)
     if years is not None and years >= 3:
-        score -= 20 if years < 5 else 35
+        parts.append({"label": "Experience required", "points": -20 if years < 5 else -35,
+                      "note": f"Asks for {years}+ years of experience"})
         flags.append(f"asks for {years}+ years of experience")
 
-    # Clearance
-    needs = None
-    if re.search(r"top secret|ts/sci", text):
-        needs = "top secret"
-    elif re.search(r"\bsecret\b.{0,20}clearance|clearance.{0,20}\bsecret\b|active secret", text):
-        needs = "secret"
-    if needs and needs not in config.CLEARANCE_HELD:
-        score -= 25
-        flags.append(f"requires {needs} clearance")
+    # Clearance: a gap if you lack it, a plus if you hold it (fewer applicants qualify)
+    need = clearance.needed(text)
+    if need and need["level"] != "unspecified":
+        lvl = need["level"]
+        if clearance.held(lvl):
+            if not need["soft"]:
+                parts.append({"label": "Clearance you hold", "points": 8,
+                              "note": f"Needs a {lvl} clearance, which you have, so fewer applicants qualify"})
+                reasons.append(f"{lvl} clearance you hold")
+        elif not need["soft"]:
+            parts.append({"label": "Clearance required", "points": -25,
+                          "note": f"Needs a {lvl} clearance (set CLEARANCE_HELD in config.py if you have one)"})
+            flags.append(f"requires {lvl} clearance")
 
     # Certs I don't have
     lacking = [c for c in config.CERTS_I_LACK if re.search(rf"\b{re.escape(c)}\b", text)]
     if lacking:
-        score -= 5 * len(lacking)
+        parts.append({"label": "Certs you lack", "points": -5 * len(lacking),
+                      "note": ", ".join(c.upper() for c in lacking) + " (-5 each)"})
         flags.append("mentions certs you lack: " + ", ".join(c.upper() for c in lacking))
 
-    score = max(0, min(100, score))
+    score = max(0, min(100, sum(p["points"] for p in parts)))
     summary = ("Keyword match: " + "; ".join(reasons)) if reasons else "Keyword match: no strong signals"
     return {"score": score, "summary": summary, "red_flags": flags,
-            "job_summary": quick_summary(job)}
+            "job_summary": quick_summary(job), "breakdown": parts}
 
 
 def quick_summary(job: dict) -> str:

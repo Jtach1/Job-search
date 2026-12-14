@@ -36,6 +36,9 @@ TITLE_INCLUDE = [
     # federal titles are worded differently, e.g. "IT Specialist (INFOSEC)"
     r"infosec", r"cybersecurity", r"cyber security", r"information security",
     r"it specialist",
+    # cleared and contractor wording
+    r"cyber defense", r"network defense", r"information assurance", r"\bisso\b",
+    r"information system security", r"security control assessor", r"\bcnd\b",
 ]
 # Filtering out senior/management titles up front saves API calls on jobs
 # that would score low anyway.
@@ -64,7 +67,9 @@ LOCATION_EXCLUDE = [
 # --- USAJOBS -----------------------------------------------------------------
 # Needs USAJOBS_API_KEY and USAJOBS_EMAIL set as environment variables.
 # Without them the USAJOBS step is skipped and everything else still runs.
-USAJOBS_KEYWORDS = ["SOC analyst", "cybersecurity analyst", "information security analyst"]
+USAJOBS_KEYWORDS = ["SOC analyst", "cybersecurity analyst", "information security analyst",
+                    "cyber defense analyst", "information assurance", "IT specialist INFOSEC",
+                    "security operations", "incident response"]
 USAJOBS_DAYS_POSTED = 30  # only look at postings from the last N days (max 60)
 
 # --- Email alerts ----------------------------------------------------------------
@@ -96,8 +101,9 @@ MY_CERTS = {
 # Other skills or tools you can honestly claim. Add your real ones (splunk, python, ...).
 MY_SKILLS = ["siem", "incident response", "triage", "python", "networking", "active directory"]
 # Clearance levels you hold, lowercase. Valid values: "secret", "top secret".
-# Leave empty if you have none or it has lapsed.
-CLEARANCE_HELD = []
+# Leave empty if you have none or it has lapsed. If you hold one, list it: jobs that need it get
+# a bonus instead of a penalty, and show a green "you have it" tag in the dashboard.
+CLEARANCE_HELD = ["secret"]
 # Certs you do NOT have. If a posting mentions one, it gets flagged and docked a little.
 CERTS_I_LACK = ["cissp", "cism", "ceh", "gcih", "gcia", "gsec", "oscp", "casp"]
 
@@ -110,6 +116,7 @@ DASHBOARD_PORT = 5000
 SCAN_ON_START = True  # run a scan as soon as the dashboard opens
 AI_SCORES_PER_SCAN = 60  # most jobs Claude scores per scan (caps cost). Extras are scored
                          # for free by keywords now and get AI-scored on a later scan.
+AI_WORKERS = 4  # how many Claude scoring calls run at the same time (1 = one at a time)
 AUTO_SCAN_HOURS = 4  # re-scan this often while the dashboard is open. 0 turns it off.
 
 # Desktop pop-up (Windows) when a scan finds brand-new jobs scoring at least this much.
