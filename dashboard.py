@@ -9,6 +9,8 @@ endpoints. Scans run in a background thread so the page never freezes.
 """
 
 import os
+import socket
+import sys
 import threading
 import time
 import webbrowser
@@ -19,9 +21,12 @@ from flask import Flask, Response, jsonify, request, send_file
 import ai
 import config
 import job_scanner
+import notify
 import resume
 import storage
 from keyword_scorer import quick_summary
+
+APP_VERSION = "3"  # bumped when the page changes, so a stale copy still running can be spotted
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # resume uploads: 5 MB max
@@ -32,10 +37,13 @@ _scan_lock = threading.Lock()
 _scan = {"running": False, "log": [], "stats": None, "error": None, "finished": None}
 
 
-def _scan_worker() -> None:
+def _scan_worker(pop_up: bool) -> None:
     try:
         stats = job_scanner.run_scan(log=lambda msg: _scan["log"].append(msg))
         stats.pop("scored_ids", None)  # not needed by the page
+        hits = stats.pop("new_hits", [])
+        if pop_up and config.NOTIFY:
+            notify.notify(hits)
         _scan["stats"] = stats
     except Exception as e:  # show the problem on the page instead of dying silently
         _scan["error"] = str(e)
@@ -45,12 +53,13 @@ def _scan_worker() -> None:
         _scan_lock.release()
 
 
-def start_scan() -> bool:
-    """Start a scan in the background. False if one is already running."""
+def start_scan(pop_up: bool = True) -> bool:
+    """Start a scan in the background. False if one is already running. Scans you start
+    with the button pass pop_up=False, since you're already looking at the page."""
     if not _scan_lock.acquire(blocking=False):
         return False
     _scan.update(running=True, log=[], error=None)
-    threading.Thread(target=_scan_worker, daemon=True).start()
+    threading.Thread(target=_scan_worker, args=(pop_up,), daemon=True).start()
     return True
 
 
@@ -75,6 +84,22 @@ def _same_origin_only():
 
 # --- jobs --------------------------------------------------------------------------
 
+def job_source(job: dict) -> str:
+    """Which site a job came from, worked out from its id and link."""
+    prefix = job["id"].split(":", 1)[0]
+    if prefix == "gh":
+        return "Greenhouse"
+    if prefix == "lv":
+        return "Lever"
+    if prefix == "usa":
+        return "USAJOBS"
+    if prefix == "mail":
+        url = job.get("url", "").lower()
+        site = "LinkedIn" if "linkedin.com" in url else "Indeed" if "indeed.com" in url else "Email"
+        return f"{site} (email alert)"
+    return ""
+
+
 @app.get("/api/jobs")
 def api_jobs():
     conn = storage.init_db()
@@ -91,7 +116,8 @@ def api_jobs():
             if not job["job_summary"]:
                 job["job_summary"] = quick_summary(job)  # free fallback when there's no AI summary
             job["description"] = job["description"][:3000]
-        return jsonify(jobs=jobs, counts=storage.status_counts(conn))
+            job["source"] = job_source(job)
+        return jsonify(jobs=jobs, counts=storage.status_counts(conn), due=storage.follow_ups_due(conn))
     finally:
         conn.close()
 
@@ -111,13 +137,66 @@ def api_status():
     return jsonify(ok=True)
 
 
+@app.post("/api/track")
+def api_track():
+    """Save your notes and dates (applied on, follow up on) for one job."""
+    if not request.is_json:
+        return jsonify(error="expected JSON"), 400
+    d = request.get_json()
+    conn = storage.init_db()
+    try:
+        if not storage.get_job(conn, str(d.get("id", ""))):
+            return jsonify(error="Job not found."), 404
+        storage.update_tracking(conn, str(d["id"]), str(d.get("notes", "")),
+                                str(d.get("applied_on", "")), str(d.get("follow_up", "")))
+    except ValueError:
+        return jsonify(error="Dates need to look like 2026-12-31."), 400
+    finally:
+        conn.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/description")
+def api_description():
+    """Replace a job's posting text with the full text you pasted, then re-score it."""
+    if not request.is_json:
+        return jsonify(error="expected JSON"), 400
+    d = request.get_json()
+    text = str(d.get("text", "")).strip()
+    if len(text) < 200:
+        return jsonify(error="That's very short. Paste the whole job posting."), 400
+    conn = storage.init_db()
+    try:
+        job = storage.get_job(conn, str(d.get("id", "")))
+        if not job:
+            return jsonify(error="Job not found."), 404
+        storage.set_description(conn, job["id"], text)
+        job["description"] = text
+        result, by = None, ""
+        try:  # re-score with the real text: Claude if it's set up, otherwise the free scorer
+            use_claude, client, profile = job_scanner.pick_scorer()
+            if use_claude:
+                result, by = job_scanner.score_job(client, profile, job), "claude"
+        except Exception:
+            result = None
+        if result is None:
+            result, by = job_scanner.score_job_keywords(job), "keywords"
+        result["scored_by"] = by
+        storage.update_scores(conn, job["id"], result)
+        return jsonify(ok=True, score=result["score"], scored_by=by)
+    except Exception as e:
+        return jsonify(error=f"Saved the text, but re-scoring failed: {e}"), 500
+    finally:
+        conn.close()
+
+
 # --- scanning ------------------------------------------------------------------------
 
 @app.post("/api/scan")
 def api_scan():
     if not request.is_json:
         return jsonify(error="expected JSON"), 400
-    return jsonify(started=start_scan())
+    return jsonify(started=start_scan(pop_up=False))
 
 
 @app.get("/api/scan_status")
@@ -137,6 +216,7 @@ def api_resume():
         has_resume=bool(r), ai=ai.available(),
         filename=(r or {}).get("filename", ""), updated=(r or {}).get("updated", ""),
         structured=bool(data), roles=len(data["experience"]) if data else 0,
+        keeps_layout=resume.keeps_layout(),
         preview=((r or {}).get("text") or "")[:1500],
     )
 
@@ -145,10 +225,14 @@ def api_resume():
 def api_resume_save():
     """Save the master resume once. Accepts an uploaded file or pasted text."""
     upload = request.files.get("file")
+    original = None
     try:
         if upload and upload.filename:
-            text = resume.extract_text(upload.filename, upload.read())
+            raw = upload.read()
+            text = resume.extract_text(upload.filename, raw)
             filename = upload.filename
+            if filename.lower().endswith(".docx"):
+                original = raw  # keep the file so tailored copies can reuse its layout
         else:
             text = request.form.get("text", "")
             filename = "pasted text"
@@ -165,40 +249,68 @@ def api_resume_save():
             warning = f"Saved, but the AI couldn't organise it: {e}"
     else:
         warning = "Saved. Set ANTHROPIC_API_KEY to enable tailoring."
-    resume.save(text, data, filename)
+    resume.save(text, data, filename, original)
     return jsonify(ok=True, warning=warning, roles=len(data["experience"]) if data else 0)
 
 
-@app.post("/api/tailor")
-def api_tailor():
+def _resume_and_job():
+    """Shared checks for the two buttons that need your resume. Returns (saved, job, error_response)."""
     if not request.is_json:
-        return jsonify(error="expected JSON"), 400
+        return None, None, (jsonify(error="expected JSON"), 400)
     if not ai.available():
-        return jsonify(error="Tailoring needs an Anthropic API key (ANTHROPIC_API_KEY)."), 400
+        return None, None, (jsonify(error="This needs an Anthropic API key (ANTHROPIC_API_KEY)."), 400)
     saved = resume.load()
     if not saved or not saved.get("data"):
-        return jsonify(error="Add your resume first with the Resume button."), 400
-
+        return None, None, (jsonify(error="Add your resume first with the Resume button."), 400)
     conn = storage.init_db()
     try:
         job = storage.get_job(conn, str(request.get_json().get("id", "")))
     finally:
         conn.close()
     if not job:
-        return jsonify(error="Job not found."), 404
+        return None, None, (jsonify(error="Job not found."), 404)
+    return saved, job, None
 
-    try:
-        tailored = resume.tailor(saved["data"], saved["text"], job)
-        path = resume.write_docx(tailored, job)
-    except Exception as e:
-        return jsonify(error=f"Tailoring failed: {e}"), 500
 
+def _send_docx(path: str, layout: str = ""):
     name = os.path.basename(path)
     response = send_file(os.path.abspath(path), as_attachment=True, download_name=name,
                          mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
     response.headers["X-Filename"] = name  # lets the page name the download
-    response.headers["Access-Control-Expose-Headers"] = "X-Filename"
+    response.headers["X-Layout"] = layout
+    response.headers["Access-Control-Expose-Headers"] = "X-Filename, X-Layout"
     return response
+
+
+@app.post("/api/tailor")
+def api_tailor():
+    saved, job, err = _resume_and_job()
+    if err:
+        return err
+    try:
+        tailored = resume.tailor(saved["data"], saved["text"], job)
+        path, layout = resume.write_docx(tailored, job, saved["data"])
+    except Exception as e:
+        return jsonify(error=f"Tailoring failed: {e}"), 500
+    return _send_docx(path, layout)
+
+
+@app.post("/api/cover_letter")
+def api_cover_letter():
+    saved, job, err = _resume_and_job()
+    if err:
+        return err
+    try:
+        paragraphs = resume.cover_letter(saved["data"], saved["text"], job)
+        path = resume.write_letter_docx(saved["data"], job, paragraphs)
+    except Exception as e:
+        return jsonify(error=f"Cover letter failed: {e}"), 500
+    return _send_docx(path, "letter")
+
+
+@app.get("/api/version")
+def api_version():
+    return jsonify(app="job-scanner", version=APP_VERSION)
 
 
 @app.get("/")
@@ -266,6 +378,7 @@ PAGE = r"""<!doctype html>
   .title { font-weight:600; font-size:14px; color:var(--text); text-decoration:none; }
   a.title:hover { color:var(--accent); text-decoration:underline; }
   .company { color:var(--muted); font-size:13px; }
+  .source { color:var(--muted); font-size:11px; opacity:.8; margin-top:2px; }
   .loc, .posted { white-space:nowrap; color:var(--muted); }
   .posted b { color:var(--text); font-weight:500; }
   .desc { min-width:300px; max-width:460px; }
@@ -281,6 +394,27 @@ PAGE = r"""<!doctype html>
   .actions .tailor { display:block; margin-bottom:6px; width:100%; }
   .mini { display:flex; gap:4px; }
   .mini button { font-size:12px; padding:2px 8px; }
+  .score.click { cursor:pointer; }
+  .score.click:hover { background:#1f2733; }
+  .pager { display:flex; gap:6px; align-items:center; justify-content:center; margin:16px 0; flex-wrap:wrap; }
+  .pager button { min-width:34px; }
+  .pager button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .bd-row { display:flex; justify-content:space-between; gap:16px; padding:8px 0; border-bottom:1px solid var(--line); }
+  .bd-row:last-of-type { border-bottom:none; }
+  .bd-label { font-weight:600; }
+  .bd-note { color:var(--muted); font-size:13px; }
+  .bd-pts { font-weight:700; white-space:nowrap; }
+  .bd-pts.pos { color:var(--good); } .bd-pts.neg { color:var(--bad); }
+  .bd-total { display:flex; justify-content:space-between; padding:10px 0 4px; font-weight:700; font-size:16px; border-top:2px solid var(--line); }
+  .actions .two { display:flex; gap:4px; margin-bottom:6px; }
+  .actions .two button { flex:1; font-size:12px; padding:4px 6px; }
+  .track { font-size:11px; color:var(--muted); margin-top:2px; }
+  .track.due { color:var(--warn); font-weight:600; }
+  .tab .n.due { color:var(--warn); }
+  dialog label.f { display:block; margin:10px 0 2px; color:var(--muted); font-size:13px; }
+  dialog input[type=date] { background:var(--bg); color:var(--text); border:1px solid var(--line);
+                            border-radius:6px; padding:5px 8px; font:inherit; color-scheme:dark; }
+  dialog .sect { border-top:1px solid var(--line); margin-top:14px; padding-top:4px; }
   .empty { color:var(--muted); text-align:center; padding:48px 0; }
   .muted { color:var(--muted); }
 
@@ -316,6 +450,7 @@ PAGE = r"""<!doctype html>
   <div class="filters">
     <label>Min score <input type="range" id="min" min="0" max="100" step="5" value="0"> <span id="minVal">0</span></label>
     <input type="text" id="q" placeholder="Search title, company, location">
+    <button id="refreshBtn" title="Reload the table">Refresh</button>
   </div>
 
   <table>
@@ -329,7 +464,46 @@ PAGE = r"""<!doctype html>
     </tr></thead>
     <tbody id="rows"></tbody>
   </table>
+  <div class="pager" id="pager"></div>
 </div>
+
+<dialog id="scoreDlg">
+  <h2 id="scoreTitle"></h2>
+  <div class="muted" id="scoreSub"></div>
+  <div id="scoreBody" style="margin-top:10px"></div>
+  <p class="muted" id="scoreLegend" style="margin:12px 0 0"></p>
+  <div class="row"><button id="scoreClose">Close</button></div>
+</dialog>
+
+<dialog id="thinDlg">
+  <h2>This posting is only a title</h2>
+  <p class="muted" id="thinText"></p>
+  <div class="row">
+    <button id="thinCancel">Cancel</button>
+    <button id="thinGo">Continue anyway</button>
+    <button class="primary" id="thinPaste">Paste the posting</button>
+  </div>
+</dialog>
+
+<dialog id="detailDlg">
+  <h2 id="detailTitle"></h2>
+  <div class="muted" id="detailSub"></div>
+  <div class="sect">
+    <label class="f" for="detailText">Full job posting. Open the job link, copy the whole posting, paste it here. It's used for tailoring and a better score.</label>
+    <textarea id="detailText" placeholder="Paste the full posting text"></textarea>
+    <div class="row" style="margin-top:0"><span class="muted" id="detailPostMsg"></span><button id="detailPostSave">Save posting and re-score</button></div>
+  </div>
+  <div class="sect">
+    <label class="f" for="detailNotes">Your notes</label>
+    <textarea id="detailNotes" style="height:90px" placeholder="Recruiter name, referral, how it went..."></textarea>
+    <div style="display:flex; gap:18px; flex-wrap:wrap">
+      <div><label class="f" for="detailApplied">Applied on</label><input type="date" id="detailApplied"></div>
+      <div><label class="f" for="detailFollow">Follow up on</label><input type="date" id="detailFollow"></div>
+    </div>
+    <div class="row"><span class="muted" id="detailTrackMsg"></span><button id="detailTrackSave">Save notes and dates</button></div>
+  </div>
+  <div class="row"><button id="detailClose">Close</button></div>
+</dialog>
 
 <dialog id="resumeDlg">
   <h2>Your resume</h2>
@@ -351,6 +525,8 @@ const $ = s => document.querySelector(s);
 const TABS = [["new","Inbox"],["saved","Saved"],["applied","Applied"],["hidden","Hidden"],["all","All"]];
 let tab = "new", wasRunning = false, searchTimer = null, jobs = [];
 let sortKey = "score", sortDir = -1, hasResume = false, aiOn = false;
+const PAGE_SIZE = 12;
+let page = 0;
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -378,32 +554,54 @@ function ago(iso) {
   return [label, d.toLocaleDateString([], { year:"numeric", month:"short", day:"numeric" })];
 }
 
-function renderTabs(counts) {
+function renderTabs(counts, due) {
   const box = $("#tabs");
   box.replaceChildren();
   for (const [key, label] of TABS) {
     const b = el("button", "tab" + (key === tab ? " on" : ""), label);
     b.appendChild(el("span", "n", counts[key] ?? 0));
-    b.onclick = () => { tab = key; load(); };
+    if (key === "applied" && due) b.appendChild(el("span", "n due", due + " due"));
+    b.onclick = () => { tab = key; load(true); };
     box.appendChild(b);
   }
 }
 
-async function tailor(job, btn) {
-  if ((job.description || "").length < 200 &&
-      !confirm("This job only has a short description (it came from an email alert), so the resume will be tailored mostly to the title. Continue?")) return;
+// Email-alert jobs have no real description. Ask whether to paste it, go on, or stop.
+function askThin(job) {
+  return new Promise(resolve => {
+    const dlg = $("#thinDlg");
+    $("#thinText").textContent = "Only the title came through (the job came from an email alert), so the result will be based mostly on the title. Paste the full posting from the job link for a much better match.";
+    const done = v => { dlg.close(); resolve(v); };
+    $("#thinGo").onclick = () => done("go"); $("#thinCancel").onclick = () => done("cancel");
+    $("#thinPaste").onclick = () => done("paste");
+    dlg.oncancel = () => resolve("cancel");
+    dlg.showModal();
+  });
+}
+
+async function makeFile(kind, job, btn) {
+  if (!aiOn) return toast("This needs an Anthropic API key. See the AI badge at the top.", true);
+  if (!hasResume) { openResume(); return toast("Add your resume first, then try again.", true); }
+  if ((job.description || "").length < 200) {
+    const choice = await askThin(job);
+    if (choice === "cancel") return;
+    if (choice === "paste") return openDetails(job);
+  }
   const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Tailoring...";
+  btn.disabled = true; btn.textContent = kind === "letter" ? "Writing..." : "Tailoring...";
   try {
-    const res = await fetch("/api/tailor", { method:"POST", headers:{"Content-Type":"application/json"},
-                                             body:JSON.stringify({ id: job.id }) });
+    const res = await fetch(kind === "letter" ? "/api/cover_letter" : "/api/tailor",
+      { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ id: job.id }) });
     if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || "Something went wrong."); }
-    const name = res.headers.get("X-Filename") || "tailored resume.docx";
+    const name = res.headers.get("X-Filename") || (kind === "letter" ? "cover letter.docx" : "tailored resume.docx");
     const url = URL.createObjectURL(await res.blob());
     const a = document.createElement("a");
     a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast("Done: " + name + " (also saved in the tailored_resumes folder)");
+    toast("Done: " + name + (kind === "letter" ? " (also saved in the tailored_resumes folder)"
+      : res.headers.get("X-Layout") === "original"
+        ? " (your own layout kept; also saved in the tailored_resumes folder)"
+        : " (plain layout. Upload your resume as a .docx to keep your own design.)"));
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -411,18 +609,67 @@ async function tailor(job, btn) {
   }
 }
 
+// --- details dialog: paste the posting, notes, dates ---
+let detailJob = null;
+function openDetails(job) {
+  detailJob = job;
+  $("#detailTitle").textContent = job.title;
+  $("#detailSub").textContent = job.company + (job.source ? "  |  via " + job.source : "");
+  $("#detailText").value = ""; $("#detailPostMsg").textContent = "";
+  $("#detailText").placeholder = (job.description || "").length < 200
+    ? "Only the title is saved for this job. Paste the full posting here."
+    : "A posting is already saved (" + job.description.length + "+ characters). Paste here only to replace it.";
+  $("#detailNotes").value = job.notes || "";
+  $("#detailApplied").value = job.applied_on || ""; $("#detailFollow").value = job.follow_up || "";
+  $("#detailTrackMsg").textContent = "";
+  $("#detailDlg").showModal();
+}
+$("#detailClose").onclick = () => $("#detailDlg").close();
+$("#detailPostSave").onclick = async () => {
+  const btn = $("#detailPostSave"), msg = $("#detailPostMsg");
+  btn.disabled = true; msg.textContent = "Saving and re-scoring...";
+  try {
+    const d = await post("/api/description", { id: detailJob.id, text: $("#detailText").value });
+    if (d.error) { msg.textContent = d.error; return; }
+    msg.textContent = "Saved. New score: " + d.score + (d.scored_by === "claude" ? " (Claude)" : " (keywords)");
+    $("#detailText").value = ""; load();
+  } catch (e) { msg.textContent = "Something went wrong: " + e.message; }
+  finally { btn.disabled = false; }
+};
+$("#detailTrackSave").onclick = async () => {
+  const d = await post("/api/track", { id: detailJob.id, notes: $("#detailNotes").value,
+                                       applied_on: $("#detailApplied").value, follow_up: $("#detailFollow").value });
+  $("#detailTrackMsg").textContent = d.error || "Saved.";
+  if (!d.error) load();
+};
+
 function row(job) {
   const tr = el("tr");
 
   const s = el("td"); const cls = job.score >= 75 ? "good" : job.score >= 60 ? "warn" : "low";
-  s.appendChild(el("div", "score " + cls, job.score)); tr.appendChild(s);
+  const badge = el("div", "score click " + cls, job.score);
+  badge.title = "Click to see how this score was worked out";
+  badge.onclick = () => showScore(job);
+  s.appendChild(badge); tr.appendChild(s);
 
   const j = el("td", "job");
   if (/^https?:\/\//i.test(job.url || "")) {
     const a = el("a", "title", job.title);
     a.href = job.url; a.target = "_blank"; a.rel = "noopener noreferrer"; j.appendChild(a);
   } else { j.appendChild(el("span", "title", job.title)); }
-  j.appendChild(el("div", "company", job.company)); tr.appendChild(j);
+  j.appendChild(el("div", "company", job.company));
+  if (job.source) j.appendChild(el("div", "source", "via " + job.source));
+  if (job.applied_on || job.follow_up || job.notes) {
+    const fmt = d => new Date(d + "T00:00:00").toLocaleDateString([], { month:"short", day:"numeric" });
+    const due = job.status === "applied" && job.follow_up && job.follow_up <= new Date().toLocaleDateString("en-CA");
+    const bits = [];
+    if (job.applied_on) bits.push("Applied " + fmt(job.applied_on));
+    if (job.follow_up) bits.push((due ? "Follow up due " : "Follow up ") + fmt(job.follow_up));
+    if (job.notes) bits.push("has notes");
+    const t = el("div", "track" + (due ? " due" : ""), bits.join(" | ")); if (job.notes) t.title = job.notes;
+    j.appendChild(t);
+  }
+  tr.appendChild(j);
 
   tr.appendChild(el("td", "loc", job.location || "Not listed"));
 
@@ -445,12 +692,12 @@ function row(job) {
 
   const act = el("td", "actions");
   const t = el("button", "primary tailor", "Tailor resume");
-  t.onclick = () => {
-    if (!aiOn) return toast("Tailoring needs an Anthropic API key. See the AI badge at the top.", true);
-    if (!hasResume) { openResume(); return toast("Add your resume first, then click Tailor again.", true); }
-    tailor(job, t);
-  };
+  t.onclick = () => makeFile("resume", job, t);
   act.appendChild(t);
+  const two = el("div", "two");
+  const cl = el("button", "", "Cover letter"); cl.onclick = () => makeFile("letter", job, cl);
+  const dt = el("button", "", "Details"); dt.title = "Paste the full posting, add notes and dates"; dt.onclick = () => openDetails(job);
+  two.appendChild(cl); two.appendChild(dt); act.appendChild(two);
   const mini = el("div", "mini");
   const set = (label, status) => {
     const b = el("button", "", label);
@@ -475,20 +722,74 @@ function renderRows() {
   });
   if (!sorted.length) {
     const td = el("td", "empty", tab === "new" ? "Nothing new here. Hit Scan now, or lower the minimum score." : "Nothing in this list.");
-    td.colSpan = 6; const tr = el("tr"); tr.appendChild(td); body.appendChild(tr); return;
+    td.colSpan = 6; const tr = el("tr"); tr.appendChild(td); body.appendChild(tr);
+    $("#pager").replaceChildren(); return;
   }
-  sorted.forEach(j => body.appendChild(row(j)));
+  const pages = Math.ceil(sorted.length / PAGE_SIZE);
+  if (page > pages - 1) page = pages - 1;  // e.g. the last job on the last page was hidden
+  sorted.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).forEach(j => body.appendChild(row(j)));
+  renderPager(sorted.length);
   document.querySelectorAll("th.sort").forEach(th => {
     const on = th.dataset.k === sortKey;
     th.classList.toggle("sorted", on); th.dataset.arrow = sortDir < 0 ? "↓" : "↑";
   });
 }
 
-async function load() {
+async function load(resetPage) {
+  if (resetPage === true) page = 0;
   const p = new URLSearchParams({ status: tab, min: $("#min").value, q: $("#q").value });
   const data = await api("/api/jobs?" + p);
-  jobs = data.jobs; renderTabs(data.counts); renderRows();
+  jobs = data.jobs; renderTabs(data.counts, data.due); renderRows();
 }
+
+function renderPager(total) {
+  const box = $("#pager"); box.replaceChildren();
+  const pages = Math.ceil(total / PAGE_SIZE);
+  if (pages <= 1) { if (total) box.appendChild(el("span", "muted", total + " job" + (total === 1 ? "" : "s"))); return; }
+  const go = p => { page = p; renderRows(); window.scrollTo({ top: 0 }); };
+  const mk = (label, p, disabled, on) => {
+    const b = el("button", on ? "on" : "", label); b.disabled = disabled; b.onclick = () => go(p); box.appendChild(b);
+  };
+  mk("Prev", page - 1, page === 0);
+  let last = -1;
+  [...new Set([0, pages - 1, page - 1, page, page + 1])].filter(n => n >= 0 && n < pages).sort((a, b) => a - b)
+    .forEach(n => {
+      if (last !== -1 && n - last > 1) box.appendChild(el("span", "muted", "..."));
+      mk(String(n + 1), n, false, n === page); last = n;
+    });
+  mk("Next", page + 1, page === pages - 1);
+  box.appendChild(el("span", "muted", "Showing " + (page * PAGE_SIZE + 1) + "-" + Math.min(total, (page + 1) * PAGE_SIZE) + " of " + total));
+}
+
+function showScore(job) {
+  $("#scoreTitle").textContent = "Score " + job.score + " / 100";
+  $("#scoreSub").textContent = job.title + " at " + job.company + "  |  scored by "
+    + (job.scored_by === "claude" ? "Claude, from your resume and the posting" : "the free keyword scorer");
+  const body = $("#scoreBody"); body.replaceChildren();
+  if (!job.breakdown.length) {
+    body.appendChild(el("p", "muted", "No breakdown was saved for this score. Run a scan and it will be added."));
+  } else {
+    let sum = 0;
+    job.breakdown.forEach(b => {
+      sum += b.points;
+      const row = el("div", "bd-row"), left = el("div");
+      left.appendChild(el("div", "bd-label", b.label));
+      if (b.note) left.appendChild(el("div", "bd-note", b.note));
+      row.appendChild(left);
+      const hasMax = b.max !== undefined && b.max !== null;
+      const txt = hasMax ? b.points + " / " + b.max : (b.points > 0 ? "+" : "") + b.points;
+      row.appendChild(el("div", "bd-pts" + (hasMax ? "" : b.points >= 0 ? " pos" : " neg"), txt));
+      body.appendChild(row);
+    });
+    const t = el("div", "bd-total"); t.appendChild(el("span", "", "Total"));
+    t.appendChild(el("span", "", job.score + " / 100")); body.appendChild(t);
+    if (job.breakdown.every(b => b.max === undefined || b.max === null) && sum !== job.score)
+      body.appendChild(el("div", "bd-note", "Raw sum " + sum + ", kept between 0 and 100."));
+  }
+  $("#scoreLegend").textContent = "75 and up: strong fit (green). 60 to 74: worth a look (yellow). Under 60: weak fit (gray).";
+  $("#scoreDlg").showModal();
+}
+$("#scoreClose").onclick = () => $("#scoreDlg").close();
 
 function renderScan(s) {
   aiOn = s.ai;
@@ -505,7 +806,8 @@ function renderScan(s) {
     const t = new Date(s.finished).toLocaleTimeString([], { hour:"numeric", minute:"2-digit" });
     const r = Object.entries(s.stats.rejected).map(([why, n]) => n + " " + why).join(", ");
     line.textContent = "Last scan " + t + " (" + s.stats.scorer + "): " + s.stats.fetched + " fetched, "
-      + s.stats.passed + " passed filters, " + s.stats.new + " new." + (r ? " Dropped: " + r + "." : "");
+      + s.stats.passed + " passed filters, " + s.stats.new + " new." + (r ? " Dropped: " + r + "." : "")
+      + (s.stats.waiting_for_ai ? " " + s.stats.waiting_for_ai + " more will get AI summaries on the next scan." : "");
     return;
   }
   line.textContent = "No scan yet since the dashboard started.";
@@ -531,7 +833,8 @@ async function refreshBanner() {
 async function openResume() {
   const r = await resumeInfo();
   $("#resumeStatus").textContent = r.has_resume
-    ? "Saved: " + r.filename + (r.structured ? " (" + r.roles + " role" + (r.roles === 1 ? "" : "s") + " found). Saving again replaces it." : " (not organised yet).")
+    ? "Saved: " + r.filename + (r.structured ? " (" + r.roles + " role" + (r.roles === 1 ? "" : "s") + " found). " : " (not organised yet). ")
+      + (r.keeps_layout ? "Your own Word layout will be kept." : "Plain layout will be used. Upload a .docx to keep your own design.")
     : "No resume saved yet.";
   $("#resumeMsg").textContent = ""; $("#resumeFile").value = ""; $("#resumeText").value = "";
   $("#resumeDlg").showModal();
@@ -552,11 +855,12 @@ $("#resumeSave").onclick = async () => {
 
 document.querySelectorAll("th.sort").forEach(th => th.onclick = () => {
   if (sortKey === th.dataset.k) sortDir = -sortDir; else { sortKey = th.dataset.k; sortDir = th.dataset.k === "location" ? 1 : -1; }
-  renderRows();
+  page = 0; renderRows();
 });
 $("#scanBtn").onclick = async () => { await post("/api/scan"); wasRunning = true; pollScan(); };
-$("#min").oninput = () => { $("#minVal").textContent = $("#min").value; load(); };
-$("#q").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(load, 250); };
+$("#refreshBtn").onclick = () => load();
+$("#min").oninput = () => { $("#minVal").textContent = $("#min").value; load(true); };
+$("#q").oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => load(true), 250); };
 
 load(); pollScan();
 </script>
@@ -565,10 +869,56 @@ load(); pollScan();
 """
 
 
+def _port_in_use(port: int) -> bool:
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _same_app_running(url: str) -> bool:
+    """True if whatever is on our port is this version of the dashboard."""
+    try:
+        import requests
+        info = requests.get(url + "/api/version", timeout=2).json()
+        return info.get("app") == "job-scanner" and info.get("version") == APP_VERSION
+    except Exception:
+        return False
+
+
+def _tell_user(message: str) -> None:
+    """Show a message even when there's no console window (Windows pop-up, else print)."""
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, message, "Job Scanner", 0x40)
+    except Exception:
+        print(message)
+
+
 if __name__ == "__main__":
+    # Packaged .exe: keep the database and resumes next to the program, not wherever it was launched from
+    if getattr(sys, "frozen", False):
+        os.chdir(os.path.dirname(sys.executable))
+    # Started with no console window: send output to a log file instead of nowhere
+    if sys.stdout is None or sys.stderr is None:
+        log_file = open("dashboard.log", "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stdout or log_file
+        sys.stderr = sys.stderr or log_file
+
     url = f"http://127.0.0.1:{config.DASHBOARD_PORT}"
+    if _port_in_use(config.DASHBOARD_PORT):
+        # Already running: just open it, unless it's an old copy that would show the old page
+        if _same_app_running(url):
+            webbrowser.open(url)
+        else:
+            _tell_user("An older copy of Job Scanner (or something else) is still using port "
+                       f"{config.DASHBOARD_PORT}.\n\nClose it first: Task Manager > find 'python' or "
+                       "'JobScanner' > End task. Then start Job Scanner again.")
+        sys.exit(0)
+
     if config.AUTO_SCAN_HOURS > 0:
         threading.Thread(target=_auto_scan_loop, daemon=True).start()
     threading.Timer(1.0, webbrowser.open, args=[url]).start()
+    if config.SCAN_ON_START:
+        threading.Timer(2.0, start_scan).start()
     print(f"Dashboard running at {url}  (close this window to stop it)")
     app.run(host="127.0.0.1", port=config.DASHBOARD_PORT, debug=False)

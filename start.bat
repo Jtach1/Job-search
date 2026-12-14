@@ -1,6 +1,5 @@
 @echo off
-REM Double-click to start the dashboard. It opens in your browser.
-REM Close this window to stop it.
+REM Double-click to start Job Scanner. It opens in your browser with no black window.
+REM To stop it, end "pythonw" in Task Manager (or use start_debug.bat to see a window).
 cd /d "%~dp0"
-py dashboard.py
-pause
+start "" pyw dashboard.py
