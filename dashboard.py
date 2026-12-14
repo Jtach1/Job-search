@@ -19,14 +19,16 @@ from datetime import datetime
 from flask import Flask, Response, jsonify, request, send_file
 
 import ai
+import clearance
 import config
+import dedupe
 import job_scanner
 import notify
 import resume
 import storage
 from keyword_scorer import quick_summary
 
-APP_VERSION = "3"  # bumped when the page changes, so a stale copy still running can be spotted
+APP_VERSION = "5"  # bumped when the page changes, so a stale copy still running can be spotted
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024  # resume uploads: 5 MB max
@@ -100,6 +102,49 @@ def job_source(job: dict) -> str:
     return ""
 
 
+_RANK = {"new": 0, "hidden": 1, "saved": 2, "applied": 3}
+
+
+def merged_jobs(conn) -> list[dict]:
+    """Every job, with copies of the same posting folded into one row.
+    The best copy (full text first, then highest score) is shown; the others become extra sources."""
+    jobs = storage.list_jobs(conn, "all", 0, "", limit=20000)
+    for job in jobs:
+        job["source"] = job_source(job)
+    merged = []
+    for members in dedupe.group(jobs):
+        members.sort(key=lambda j: (len(j["description"]) >= 200, j["score"], len(j["description"])), reverse=True)
+        row = dict(members[0])
+        row["member_ids"] = [m["id"] for m in members]
+        seen, row["sources"] = set(), []
+        for m in members:
+            if m["source"] not in seen:
+                seen.add(m["source"])
+                row["sources"].append({"source": m["source"], "url": m["url"]})
+        by_action = sorted(members, key=lambda m: -_RANK.get(m["status"], 0))
+        row["status"] = by_action[0]["status"]  # applied beats saved beats hidden beats new
+        row["applied_on"] = next((m["applied_on"] for m in by_action if m["applied_on"]), "")
+        row["follow_up"] = next((m["follow_up"] for m in by_action if m["follow_up"]), "")
+        row["notes"] = "\n".join(dict.fromkeys(m["notes"] for m in by_action if m["notes"]))
+        merged.append(row)
+    return merged
+
+
+def members_of(conn, job_id: str) -> list[str]:
+    """Ids of every copy of the same posting as job_id (including itself)."""
+    for row in merged_jobs(conn):
+        if job_id in row["member_ids"]:
+            return row["member_ids"]
+    return [job_id]
+
+
+def _clearance_tag(job: dict) -> dict | None:
+    need = clearance.needed(f"{job['title']} {job['description']}")
+    if not need:
+        return None
+    return {"level": need["level"], "soft": need["soft"], "held": clearance.held(need["level"])}
+
+
 @app.get("/api/jobs")
 def api_jobs():
     conn = storage.init_db()
@@ -111,13 +156,30 @@ def api_jobs():
             min_score = int(request.args.get("min", 0))
         except ValueError:
             min_score = 0
-        jobs = storage.list_jobs(conn, status, min_score, request.args.get("q", "").strip())
+        q = request.args.get("q", "").strip().lower()
+
+        everything = merged_jobs(conn)
+        counts = {s: 0 for s in storage.STATUSES}
+        today = datetime.now().strftime("%Y-%m-%d")
+        due = 0
+        for j in everything:
+            counts[j["status"]] += 1
+            if j["status"] == "applied" and j["follow_up"] and j["follow_up"] <= today:
+                due += 1
+        counts["all"] = len(everything)
+
+        jobs = [j for j in everything
+                if (status == "all" or j["status"] == status) and j["score"] >= min_score
+                and (not q or q in f"{j['title']} {j['company']} {j['location']}".lower())]
+        jobs.sort(key=lambda j: j["first_seen"], reverse=True)  # newest first, then best score first
+        jobs.sort(key=lambda j: -j["score"])
+        jobs = jobs[:500]
         for job in jobs:
             if not job["job_summary"]:
                 job["job_summary"] = quick_summary(job)  # free fallback when there's no AI summary
+            job["clearance"] = _clearance_tag(job)
             job["description"] = job["description"][:3000]
-            job["source"] = job_source(job)
-        return jsonify(jobs=jobs, counts=storage.status_counts(conn), due=storage.follow_ups_due(conn))
+        return jsonify(jobs=jobs, counts=counts, due=due)
     finally:
         conn.close()
 
@@ -129,7 +191,8 @@ def api_status():
     data = request.get_json()
     conn = storage.init_db()
     try:
-        storage.set_status(conn, str(data.get("id", "")), str(data.get("status", "")))
+        for job_id in members_of(conn, str(data.get("id", ""))):  # every copy of the same posting
+            storage.set_status(conn, job_id, str(data.get("status", "")))
     except ValueError as e:
         return jsonify(error=str(e)), 400
     finally:
@@ -147,8 +210,9 @@ def api_track():
     try:
         if not storage.get_job(conn, str(d.get("id", ""))):
             return jsonify(error="Job not found."), 404
-        storage.update_tracking(conn, str(d["id"]), str(d.get("notes", "")),
-                                str(d.get("applied_on", "")), str(d.get("follow_up", "")))
+        for job_id in members_of(conn, str(d["id"])):
+            storage.update_tracking(conn, job_id, str(d.get("notes", "")),
+                                    str(d.get("applied_on", "")), str(d.get("follow_up", "")))
     except ValueError:
         return jsonify(error="Dates need to look like 2026-12-31."), 400
     finally:
@@ -408,6 +472,10 @@ PAGE = r"""<!doctype html>
   .bd-total { display:flex; justify-content:space-between; padding:10px 0 4px; font-weight:700; font-size:16px; border-top:2px solid var(--line); }
   .actions .two { display:flex; gap:4px; margin-bottom:6px; }
   .actions .two button { flex:1; font-size:12px; padding:4px 6px; }
+  .source a.srclink { color:inherit; text-decoration:underline dotted; }
+  .source a.srclink:hover { color:var(--accent); }
+  .clr { font-size:11px; margin-top:3px; color:var(--muted); }
+  .clr.ok { color:var(--good); } .clr.no { color:var(--warn); }
   .track { font-size:11px; color:var(--muted); margin-top:2px; }
   .track.due { color:var(--warn); font-weight:600; }
   .tab .n.due { color:var(--warn); }
@@ -614,7 +682,7 @@ let detailJob = null;
 function openDetails(job) {
   detailJob = job;
   $("#detailTitle").textContent = job.title;
-  $("#detailSub").textContent = job.company + (job.source ? "  |  via " + job.source : "");
+  $("#detailSub").textContent = job.company + ((job.sources || []).length ? "  |  via " + job.sources.map(s => s.source).join(" + ") : "");
   $("#detailText").value = ""; $("#detailPostMsg").textContent = "";
   $("#detailText").placeholder = (job.description || "").length < 200
     ? "Only the title is saved for this job. Paste the full posting here."
@@ -658,7 +726,23 @@ function row(job) {
     a.href = job.url; a.target = "_blank"; a.rel = "noopener noreferrer"; j.appendChild(a);
   } else { j.appendChild(el("span", "title", job.title)); }
   j.appendChild(el("div", "company", job.company));
-  if (job.source) j.appendChild(el("div", "source", "via " + job.source));
+  if ((job.sources || []).length) {
+    const src = el("div", "source", "via ");
+    job.sources.forEach((s, i) => {
+      if (i) src.appendChild(document.createTextNode(" + "));
+      if (/^https?:\/\//i.test(s.url || "")) {
+        const a = el("a", "srclink", s.source); a.href = s.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+        src.appendChild(a);
+      } else src.appendChild(document.createTextNode(s.source));
+    });
+    j.appendChild(src);
+  }
+  if (job.clearance) {
+    const c = job.clearance, lvl = c.level === "unspecified" ? "Clearance" : c.level === "top secret" ? "Top Secret" : "Secret";
+    const txt = lvl + (c.level === "unspecified" ? " mentioned" : " clearance") + (c.soft ? " (eligibility)" : "")
+              + (c.level !== "unspecified" ? (c.held ? " | you have it" : " | you don't have it") : "");
+    j.appendChild(el("div", "clr " + (c.level !== "unspecified" && c.held ? "ok" : c.soft || c.level === "unspecified" ? "" : "no"), txt));
+  }
   if (job.applied_on || job.follow_up || job.notes) {
     const fmt = d => new Date(d + "T00:00:00").toLocaleDateString([], { month:"short", day:"numeric" });
     const due = job.status === "applied" && job.follow_up && job.follow_up <= new Date().toLocaleDateString("en-CA");
@@ -813,9 +897,12 @@ function renderScan(s) {
   line.textContent = "No scan yet since the dashboard started.";
 }
 
+let polls = 0;
 async function pollScan() {
   const s = await api("/api/scan_status");
   renderScan(s); refreshBanner();
+  // While a scan runs, refresh the table every few seconds so new jobs appear as they're scored
+  if (s.running && ++polls % 5 === 0 && !document.querySelector("dialog[open]")) load();
   if (s.running) { wasRunning = true; setTimeout(pollScan, 1000); }
   else if (wasRunning) { wasRunning = false; load(); }
 }

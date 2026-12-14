@@ -10,7 +10,8 @@ Python tool that scans company job boards and uses AI to score each posting agai
 5. `dashboard.py` is a local Flask web dashboard: a sortable table of jobs with posted date, location, a short summary of what the job is, and your fit score.
 6. `resume.py` saves your resume once and tailors it to any job on request, producing a new .docx each time. It only rewords facts already in your resume; anything it invents (employers, skills, numbers, credentials) is stripped out before the file is made. It also writes cover letters with the same fact check, and never calls a finished degree "in progress".
 7. Application tracker: marking a job Applied stamps the date and sets a follow-up reminder (`FOLLOW_UP_DAYS`). The Details button holds notes, dates, and a box to paste the full posting for email-alert jobs, which only arrive with a title.
-8. `notify.py` shows a Windows pop-up when an automatic scan finds new jobs scoring `NOTIFY_MIN_SCORE` or higher.
+8. `dedupe.py` folds copies of the same job (company board + Indeed + LinkedIn) into one row that lists every source. `clearance.py` spots clearance wording; set `CLEARANCE_HELD` in `config.py` so jobs needing a clearance you hold score higher and get a green tag.
+9. `notify.py` shows a Windows pop-up when an automatic scan finds new jobs scoring `NOTIFY_MIN_SCORE` or higher.
 
 ## Setup
 ```
