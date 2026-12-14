@@ -158,7 +158,7 @@ def get_job(conn, job_id: str) -> dict | None:
     return _row_to_job(row) if row else None
 
 
-def list_jobs(conn, status: str = "new", min_score: int = 0, query: str = "") -> list[dict]:
+def list_jobs(conn, status: str = "new", min_score: int = 0, query: str = "", limit: int = 500) -> list[dict]:
     sql = _JOB_SELECT + " WHERE score >= ?"
     args: list = [min_score]
     if status != "all":
@@ -167,7 +167,8 @@ def list_jobs(conn, status: str = "new", min_score: int = 0, query: str = "") ->
     if query:
         sql += " AND (title LIKE ? OR company LIKE ? OR location LIKE ?)"
         args += [f"%{query}%"] * 3
-    sql += " ORDER BY score DESC, first_seen DESC LIMIT 500"
+    sql += " ORDER BY score DESC, first_seen DESC LIMIT ?"
+    args.append(limit)
     return [_row_to_job(row) for row in conn.execute(sql, args)]
 
 

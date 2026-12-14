@@ -14,6 +14,7 @@ import os
 import re
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import ai
 import config
@@ -105,24 +106,27 @@ def run_scan(log=print) -> dict:
     new_count = sum(1 for _, is_new in to_score if is_new)
     log(f"{len(all_jobs)} fetched, {len(matched)} passed filters, {new_count} new")
 
+    # Decide up front who gets the AI (limited per scan) and who gets the free scorer.
     ai_left = config.AI_SCORES_PER_SCAN if use_claude else 0
-    scored_ids, ai_count, new_hits = [], 0, []
-    for i, (job, is_new) in enumerate(to_score, 1):
+    work = []  # (job, is_new, with_ai)
+    for job, is_new in to_score:
         with_ai = use_claude and ai_left > 0
         if use_claude and not with_ai and not is_new:
             continue  # out of AI budget: leave older jobs for the next scan
+        if with_ai:
+            ai_left -= 1
         if not is_new:
             # Keep any full posting text you pasted in, instead of the thinner copy from this fetch
             stored = storage.get_job(conn, job["id"])
             if stored and len(stored["description"]) > len(job.get("description", "")):
                 job = {**job, "description": stored["description"]}
-        log(f"Scoring {i}/{len(to_score)}: {job['title']} @ {job['company']}")
-        try:
-            result = score_job(client, profile, job) if with_ai else score_job_keywords(job)
-        except Exception as e:
-            # Not saving it means it gets retried on the next run
-            log(f"  scoring failed, will retry next run: {e}")
-            continue
+        work.append((job, is_new, with_ai))
+
+    scored_ids, ai_count, new_hits = [], 0, []
+
+    def finish(job, is_new, with_ai, result):
+        """Save one result. Runs on this thread only, so the database never sees two writers."""
+        nonlocal ai_count
         result["scored_by"] = "claude" if with_ai else "keywords"
         if is_new:
             storage.save(conn, job, result)
@@ -132,9 +136,29 @@ def run_scan(log=print) -> dict:
         if is_new and result["score"] >= config.NOTIFY_MIN_SCORE:
             new_hits.append({"title": job["title"], "company": job["company"], "score": result["score"]})
         if with_ai:
-            ai_left -= 1
             ai_count += 1
-            time.sleep(0.5)  # small pause to stay well under rate limits
+        log(f"Scored {len(scored_ids)}/{len(work)}: {job['title']} @ {job['company']}")
+
+    # The free scorer is instant. Do those first so results show up right away.
+    for job, is_new, with_ai in work:
+        if not with_ai:
+            finish(job, is_new, False, score_job_keywords(job))
+
+    # Claude calls spend most of their time waiting on the network, so a few run at once.
+    ai_work = [w for w in work if w[2]]
+    if ai_work:
+        with ThreadPoolExecutor(max_workers=max(1, config.AI_WORKERS)) as pool:
+            futures = {pool.submit(score_job, client, profile, job): (job, is_new)
+                       for job, is_new, _ in ai_work}
+            for fut in as_completed(futures):
+                job, is_new = futures[fut]
+                try:
+                    result = fut.result()
+                except Exception as e:
+                    # Not saving it means it gets retried on the next run
+                    log(f"  scoring failed, will retry next run: {job['title']}: {e}")
+                    continue
+                finish(job, is_new, True, result)
 
     conn.close()
     return {

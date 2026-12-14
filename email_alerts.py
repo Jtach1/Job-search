@@ -34,6 +34,8 @@ _NOISE = re.compile(
 _AGE = re.compile(r"^(just posted|today|new|hiring ongoing|(active )?\d+\+? days? ago|posted .*)$", re.I)
 # Pulls the number out of "3 days ago"; "just posted" and "today" count as 0
 _AGE_DAYS = re.compile(r"^(?:(?:active )?(\d+)\+? days? ago|just posted|today)$", re.I)
+# A bare company rating such as "3.4"
+_RATING = re.compile(r"^\d(\.\d)?$")
 # Looks like a place: "Houston, TX", "Remote", "United States"
 _PLACE = re.compile(r",\s*[A-Z]{2}(\s+\d{5})?$|^(remote|hybrid)|united states", re.I)
 # Indeed links that point at companies/salaries rather than a posting
@@ -128,7 +130,9 @@ def parse_alert_html(html: str, sender_domain: str, received: date | None = None
             age = _AGE_DAYS.match(text)
             if age and age_days is None:
                 age_days = int(age.group(1)) if age.group(1) else 0
-            if not _NOISE.search(text) and not _AGE.match(text) and len(text) < 300:
+            text = re.sub(r"^[\s\-\u2013\u2014\u00b7\u2022|]+", "", text)  # stray "- " or "· " in front
+            if text and not _RATING.match(text) and not _NOISE.search(text) \
+                    and not _AGE.match(text) and len(text) < 300:
                 around.append(text)
         around = around[:6]
 
@@ -140,14 +144,15 @@ def parse_alert_html(html: str, sender_domain: str, received: date | None = None
         company, location = "", ""
         if around:
             first = around[0]
-            if " · " in first:
-                company, location = [p.strip() for p in first.split(" · ", 1)]
+            if " \u00b7 " in first:
+                company, location = [p.strip() for p in first.split(" \u00b7 ", 1)]
             elif _PLACE.search(first) and len(first) < 60:
                 location = first  # no company shown for this posting
             else:
                 company = first
-                if len(around) > 1 and len(around[1]) < 80:
-                    location = around[1]
+                rest = [t for t in around[1:] if len(t) < 80]
+                # Prefer the first line that looks like a place, otherwise the next line
+                location = next((t for t in rest if _PLACE.search(t)), rest[0] if rest else "")
 
         title = tokens[i][2]
         href = tokens[i][1]
